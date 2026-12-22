@@ -106,8 +106,8 @@ mavenPublishing {
         )
     )
 
-    publishToMavenCentral(SonatypeHost.CENTRAL_PORTAL)
-    signAllPublications()
+    // publishToMavenCentral(SonatypeHost.CENTRAL_PORTAL)
+    // signAllPublications()
 
     val publishVersion = providers.gradleProperty("PUBLISH_VERSION")
         .orElse("2.3.8")
