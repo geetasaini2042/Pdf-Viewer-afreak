@@ -50,6 +50,7 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
     private var isZoomingInProgress = false
     private var wasPinchingInGesture = false
     private var ignoreScaleAfterPointerUp = false
+    private var isAdjustingZoomOutBounds = false
     private var zoomAnimator: ValueAnimator? = null
 
     private var lastTouchX = 0f
@@ -101,6 +102,8 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
 
     init {
         setWillNotDraw(false)
+        clipToPadding = false
+        clipChildren = false
         layoutManager = DriveLinearLayoutManager(context)
     }
 
@@ -108,7 +111,7 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
         override fun calculateExtraLayoutSpace(state: State, extraLayoutSpace: IntArray) {
             super.calculateExtraLayoutSpace(state, extraLayoutSpace)
             if (scaleFactor < 0.999f && height > 0) {
-                val neededBottom = ceil(height * (1f / scaleFactor - 1f)).toInt()
+                val neededBottom = ceil(height * (1f / scaleFactor - 1f)).toInt() + dpToPx(64f).toInt()
                 extraLayoutSpace[1] += neededBottom
             }
         }
@@ -133,6 +136,7 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
         if (scaleFactor < minZoom) {
             scaleFactor = minZoom
             clampPosition()
+            enforceZoomOutBounds()
             syncZoomOutLayoutIfNeeded(true)
             invalidate()
             zoomChangeListener?.invoke(isZoomedIn(), scaleFactor)
@@ -164,6 +168,51 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
         zoomEndListener = listener
     }
 
+    fun ensureZoomOutBounds() {
+        enforceZoomOutBounds()
+    }
+
+    fun getCurrentVisiblePageIndex(): Int {
+        val lm = layoutManager as? LinearLayoutManager ?: return -1
+        val count = adapter?.itemCount ?: 0
+        if (count <= 0) return -1
+        if (count == 1) return 0
+
+        val canScrollUp = super.canScrollVertically(-1)
+        val canScrollDown = canScrollContentDown()
+
+        if (!canScrollUp && posY >= -2f) {
+            return 0
+        }
+        if (!canScrollDown && canScrollUp) {
+            return (count - 1).coerceAtLeast(0)
+        }
+
+        val firstPos = lm.findFirstVisibleItemPosition()
+        val lastPos = lm.findLastVisibleItemPosition()
+        if (firstPos == NO_POSITION || lastPos == NO_POSITION) return -1
+
+        val viewportCenterY = (height / 2f - posY) / scaleFactor
+        var bestPos = firstPos
+        var bestDist = Float.MAX_VALUE
+
+        for (pos in firstPos..lastPos) {
+            val child = lm.findViewByPosition(pos) ?: continue
+            val top = lm.getDecoratedTop(child).toFloat()
+            val bottom = lm.getDecoratedBottom(child).toFloat()
+            if (viewportCenterY in top..bottom) {
+                return pos.coerceIn(0, count - 1)
+            }
+            val childCenter = (top + bottom) / 2f
+            val dist = abs(viewportCenterY - childCenter)
+            if (dist < bestDist) {
+                bestDist = dist
+                bestPos = pos
+            }
+        }
+        return bestPos.coerceIn(0, count - 1)
+    }
+
     private fun dpToPx(dp: Float): Float = dp * resources.displayMetrics.density
 
     private fun syncZoomOutLayoutIfNeeded(force: Boolean = false) {
@@ -179,6 +228,88 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
             } else {
                 post { requestLayout() }
             }
+        }
+    }
+
+    private fun isEntireContentFittingVertically(): Boolean {
+        if (scaleFactor >= 0.999f || height <= 0) return false
+        val count = adapter?.itemCount ?: return false
+        if (count <= 0) return false
+        val lm = layoutManager as? LinearLayoutManager ?: return false
+        val firstView = lm.findViewByPosition(0) ?: return false
+        val lastView = lm.findViewByPosition(count - 1) ?: return false
+        val rawHeight = (lm.getDecoratedBottom(lastView) + paddingBottom) - lm.getDecoratedTop(firstView)
+        return rawHeight * scaleFactor <= height
+    }
+
+    private fun getMaxDownScrollUnscaled(): Int? {
+        if (scaleFactor >= 0.999f || height <= 0) return null
+        val count = adapter?.itemCount ?: return null
+        if (count <= 0) return null
+        val lm = layoutManager as? LinearLayoutManager ?: return null
+        val lastView = lm.findViewByPosition(count - 1) ?: return null
+        val lastBottom = (lm.getDecoratedBottom(lastView) + paddingBottom).toFloat()
+        val visibleBottomUnscaled = (height - posY) / scaleFactor
+        return (lastBottom - visibleBottomUnscaled).toInt().coerceAtLeast(0)
+    }
+
+    private fun canScrollContentDown(): Boolean {
+        if (!super.canScrollVertically(1)) return false
+        if (scaleFactor < 0.999f) {
+            val maxDown = getMaxDownScrollUnscaled()
+            if (maxDown != null) return maxDown > 1
+        }
+        return true
+    }
+
+    private fun enforceZoomOutBounds() {
+        if (isAdjustingZoomOutBounds || isInLayout || height <= 0) return
+        if (scaleFactor >= 0.999f) return
+        val count = adapter?.itemCount ?: 0
+        if (count <= 0) return
+        val lm = layoutManager as? LinearLayoutManager ?: return
+
+        val firstView = lm.findViewByPosition(0)
+        val lastView = lm.findViewByPosition(count - 1)
+
+        if (firstView != null && lastView != null) {
+            val contentTop = lm.getDecoratedTop(firstView).toFloat()
+            val contentBottom = (lm.getDecoratedBottom(lastView) + paddingBottom).toFloat()
+            val rawContentHeight = contentBottom - contentTop
+            if (rawContentHeight * scaleFactor <= height) {
+                val targetPosY = (height - rawContentHeight * scaleFactor) / 2f - contentTop * scaleFactor
+                if (abs(posY - targetPosY) > 0.5f) {
+                    posY = targetPosY
+                    invalidate()
+                }
+                return
+            }
+        }
+
+        if (posY != 0f) {
+            posY = 0f
+            invalidate()
+        }
+
+        if (lastView != null) {
+            val lastBottom = (lm.getDecoratedBottom(lastView) + paddingBottom).toFloat()
+            val visibleBottomUnscaled = height / scaleFactor
+            val shortfall = visibleBottomUnscaled - lastBottom
+            if (shortfall > 1f && super.canScrollVertically(-1)) {
+                isAdjustingZoomOutBounds = true
+                try {
+                    scrollBy(0, -ceil(shortfall).toInt())
+                } finally {
+                    isAdjustingZoomOutBounds = false
+                }
+            }
+        }
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        super.onLayout(changed, l, t, r, b)
+        if (scaleFactor < 0.999f) {
+            post { enforceZoomOutBounds() }
         }
     }
 
@@ -424,12 +555,13 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
     override fun canScrollVertically(direction: Int): Boolean {
         if (isScaled()) {
             if (!isSinglePage()) {
+                if (isEntireContentFittingVertically()) return false
                 val hasBottomOverflowRoom = scaleFactor > 1f &&
                     posY > -(height * (scaleFactor - 1f)).coerceAtLeast(0f)
                 return when {
-                    direction > 0 -> super.canScrollVertically(direction) || hasBottomOverflowRoom
+                    direction > 0 -> canScrollContentDown() || hasBottomOverflowRoom
                     direction < 0 -> super.canScrollVertically(direction) || posY < 0f
-                    else -> super.canScrollVertically(1) || super.canScrollVertically(-1) || posY != 0f
+                    else -> canScrollContentDown() || super.canScrollVertically(-1) || posY != 0f
                 }
             }
             return super.canScrollVertically(direction)
@@ -438,7 +570,7 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
     }
 
     override fun computeVerticalScrollOffset(): Int {
-        return (super.computeVerticalScrollOffset() * scaleFactor - posY).roundToInt()
+        return (super.computeVerticalScrollOffset() * scaleFactor - posY).roundToInt().coerceAtLeast(0)
     }
 
     override fun computeVerticalScrollRange(): Int {
@@ -458,12 +590,17 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
 
         if (isSinglePage()) {
             posY = focusY - localY * newScale
+        } else if (newScale < 0.999f) {
+            val desiredVisualOffset = posY + localY * newScale - focusY
+            posY = 0f
+            applyMultiPageVisualOffsetDelta(desiredVisualOffset)
         } else {
             val visualDelta = posY + localY * newScale - focusY
             applyMultiPageVisualOffsetDelta(visualDelta)
         }
 
         clampPosition()
+        enforceZoomOutBounds()
         syncZoomOutLayoutIfNeeded()
         invalidate()
         awakenScrollBars()
@@ -502,12 +639,17 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
 
             if (isSinglePage()) {
                 posY = focusY - localY * newScale
+            } else if (newScale < 0.999f) {
+                val desiredVisualOffset = posY + localY * newScale - focusY
+                posY = 0f
+                applyMultiPageVisualOffsetDelta(desiredVisualOffset)
             } else {
                 val visualDelta = posY + localY * newScale - focusY
                 applyMultiPageVisualOffsetDelta(visualDelta)
             }
 
             clampPosition()
+            enforceZoomOutBounds()
             syncZoomOutLayoutIfNeeded()
             invalidate()
             awakenScrollBars()
@@ -524,6 +666,7 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
         override fun onScaleEnd(detector: ScaleGestureDetector) {
             isZoomingInProgress = false
             ignoreScaleAfterPointerUp = false
+            enforceZoomOutBounds()
             syncZoomOutLayoutIfNeeded(true)
             zoomEndListener?.invoke(scaleFactor)
         }
@@ -546,11 +689,26 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
         }
 
         if (!isSinglePage()) {
-            val maxBottomOverflow = if (scaleFactor > 1f) {
-                (height * (scaleFactor - 1f)).coerceAtLeast(0f)
-            } else {
-                0f
+            if (scaleFactor < 0.999f) {
+                val lm = layoutManager as? LinearLayoutManager
+                val count = adapter?.itemCount ?: 0
+                if (lm != null && count > 0) {
+                    val firstView = lm.findViewByPosition(0)
+                    val lastView = lm.findViewByPosition(count - 1)
+                    if (firstView != null && lastView != null) {
+                        val contentTop = lm.getDecoratedTop(firstView).toFloat()
+                        val contentBottom = (lm.getDecoratedBottom(lastView) + paddingBottom).toFloat()
+                        val rawHeight = contentBottom - contentTop
+                        if (rawHeight * scaleFactor <= height) {
+                            posY = (height - rawHeight * scaleFactor) / 2f - contentTop * scaleFactor
+                            return
+                        }
+                    }
+                }
+                posY = 0f
+                return
             }
+            val maxBottomOverflow = (height * (scaleFactor - 1f)).coerceAtLeast(0f)
             posY = posY.coerceIn(-maxBottomOverflow, 0f)
             return
         }
@@ -570,11 +728,11 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
 
     private fun isVerticallyScrollable(): Boolean {
         if (isSinglePage()) return false
-        return super.canScrollVertically(1) || super.canScrollVertically(-1)
+        return canScrollContentDown() || super.canScrollVertically(-1)
     }
 
     private fun applyMultiPageVisualOffsetDelta(delta: Float) {
-        if (isSinglePage() || delta == 0f) return
+        if (isSinglePage() || delta == 0f || isEntireContentFittingVertically()) return
 
         var remainingDelta = delta
 
@@ -585,7 +743,14 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
         }
 
         val desiredVisualDelta = remainingDelta + multiPageScrollResidualY
-        val unscaledScroll = (desiredVisualDelta / scaleFactor).toInt()
+        var unscaledScroll = (desiredVisualDelta / scaleFactor).toInt()
+        if (unscaledScroll > 0 && scaleFactor < 0.999f) {
+            val maxDown = getMaxDownScrollUnscaled()
+            if (maxDown != null) {
+                unscaledScroll = minOf(unscaledScroll, maxDown)
+            }
+        }
+
         if (unscaledScroll != 0) {
             lastScrolledDy = 0
             scrollBy(0, unscaledScroll)
@@ -595,7 +760,7 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
             multiPageScrollResidualY = desiredVisualDelta
         }
 
-        if (multiPageScrollResidualY > 0f && !super.canScrollVertically(1)) {
+        if (multiPageScrollResidualY > 0f && !canScrollContentDown()) {
             if (scaleFactor > 1f) {
                 posY -= multiPageScrollResidualY
             }
@@ -663,12 +828,17 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
 
                 if (isSinglePage()) {
                     posY = focusY - localY * newScale
+                } else if (newScale < 0.999f) {
+                    val desiredVisualOffset = posY + localY * newScale - focusY
+                    posY = 0f
+                    applyMultiPageVisualOffsetDelta(desiredVisualOffset)
                 } else {
                     val visualDelta = posY + localY * newScale - focusY
                     applyMultiPageVisualOffsetDelta(visualDelta)
                 }
 
                 clampPosition()
+                enforceZoomOutBounds()
                 syncZoomOutLayoutIfNeeded()
                 invalidate()
                 awakenScrollBars()
@@ -677,6 +847,7 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
+                    enforceZoomOutBounds()
                     syncZoomOutLayoutIfNeeded(true)
                     zoomEndListener?.invoke(scaleFactor)
                 }
