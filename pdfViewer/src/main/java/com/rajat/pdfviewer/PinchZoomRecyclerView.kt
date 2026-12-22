@@ -9,9 +9,13 @@ import android.util.AttributeSet
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
-import android.view.animation.AccelerateDecelerateInterpolator
+import android.view.VelocityTracker
+import android.view.ViewConfiguration
+import android.view.animation.DecelerateInterpolator
+import android.widget.OverScroller
 import androidx.core.graphics.withTranslation
 import androidx.recyclerview.widget.RecyclerView
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class PinchZoomRecyclerView @JvmOverloads constructor(
@@ -23,34 +27,75 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
     private var activePointerId = INVALID_POINTER_ID
     private val scaleDetector = ScaleGestureDetector(context, ScaleListener())
     private val gestureDetector = GestureDetector(context, GestureListener())
+    private val scroller = OverScroller(context)
+    private val viewConfig = ViewConfiguration.get(context)
+    private val minFlingVelocity = viewConfig.scaledMinimumFlingVelocity
+    private val maxFlingVelocity = viewConfig.scaledMaximumFlingVelocity
+
+    private var velocityTracker: VelocityTracker? = null
+    private var lastFlingX = 0
+    private var lastFlingY = 0
+    private var lastScrolledDy = 0
 
     private var scaleFactor = 1f
     private var isZoomEnabled = true
     private var maxZoom = MAX_ZOOM
     private var zoomDuration = ZOOM_DURATION
     private var isZoomingInProgress = false
+    private var wasPinchingInGesture = false
+    private var ignoreScaleAfterPointerUp = false
     private var zoomAnimator: ValueAnimator? = null
 
     private var lastTouchX = 0f
     private var lastTouchY = 0f
     private var posX = 0f
     private var posY = 0f
-    private var ignoreScaleAfterPointerUp = false
-    private var pinchStartScale = 1f
-    private var pinchStartSpan = 1f
-    private var pinchStartFocusX = 0f
-    private var pinchStartFocusY = 0f
-    private var pinchContentFocusX = 0f
-    private var pinchContentFocusY = 0f
+    private var prevFocusX = 0f
+    private var prevFocusY = 0f
     private var multiPageScrollResidualY = 0f
-    private var blockPanUntilNextDown = false
 
     private var zoomChangeListener: ((Boolean, Float) -> Unit)? = null
     private var zoomEndListener: ((Float) -> Unit)? = null
 
+    private val flingRunnable = object : Runnable {
+        override fun run() {
+            if (scroller.computeScrollOffset()) {
+                val currX = scroller.currX
+                val currY = scroller.currY
+                val dx = (currX - lastFlingX).toFloat()
+                val dy = (currY - lastFlingY).toFloat()
+                lastFlingX = currX
+                lastFlingY = currY
+
+                val oldPosX = posX
+                val oldPosY = posY
+                lastScrolledDy = 0
+
+                posX += dx
+                if (isSinglePage()) {
+                    posY += dy
+                } else {
+                    applyMultiPageVisualOffsetDelta(-dy)
+                }
+                clampPosition()
+                invalidate()
+                awakenScrollBars()
+
+                val attemptedMove = abs(dx) >= 1f || abs(dy) >= 1f
+                val moved = posX != oldPosX || posY != oldPosY || lastScrolledDy != 0
+
+                if (!scroller.isFinished && (!attemptedMove || moved)) {
+                    postOnAnimation(this)
+                } else {
+                    scroller.abortAnimation()
+                }
+            }
+        }
+    }
+
     init {
         setWillNotDraw(false)
-        layoutManager = ZoomableLinearLayoutManager(context) { getZoomScale() }
+        layoutManager = ZoomableLinearLayoutManager(context) { 1f }
     }
 
     fun setZoomEnabled(enabled: Boolean) {
@@ -85,17 +130,88 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
         zoomEndListener = listener
     }
 
+    override fun onScrolled(dx: Int, dy: Int) {
+        super.onScrolled(dx, dy)
+        lastScrolledDy += dy
+    }
+
+    override fun onDetachedFromWindow() {
+        stopFling()
+        zoomAnimator?.cancel()
+        recycleVelocityTracker()
+        super.onDetachedFromWindow()
+    }
+
+    private fun stopFling() {
+        removeCallbacks(flingRunnable)
+        if (!scroller.isFinished) {
+            scroller.abortAnimation()
+        }
+    }
+
+    private fun startFling(velocityX: Int, velocityY: Int) {
+        stopFling()
+        lastFlingX = 0
+        lastFlingY = 0
+        scroller.fling(
+            0, 0,
+            velocityX, velocityY,
+            Int.MIN_VALUE, Int.MAX_VALUE,
+            Int.MIN_VALUE, Int.MAX_VALUE
+        )
+        postOnAnimation(flingRunnable)
+    }
+
+    private fun recycleVelocityTracker() {
+        velocityTracker?.recycle()
+        velocityTracker = null
+    }
+
     override fun onTouchEvent(ev: MotionEvent): Boolean {
         if (!isZoomEnabled) return super.onTouchEvent(ev)
 
-        if (ev.actionMasked == MotionEvent.ACTION_POINTER_UP) {
-            ignoreScaleAfterPointerUp = true
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                stopFling()
+                wasPinchingInGesture = false
+                ignoreScaleAfterPointerUp = false
+                if (velocityTracker == null) {
+                    velocityTracker = VelocityTracker.obtain()
+                } else {
+                    velocityTracker?.clear()
+                }
+                velocityTracker?.addMovement(ev)
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                stopFling()
+                ignoreScaleAfterPointerUp = false
+                velocityTracker?.clear()
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                ignoreScaleAfterPointerUp = true
+                velocityTracker?.clear()
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!scaleDetector.isInProgress && scaleFactor > 1f) {
+                    velocityTracker?.addMovement(ev)
+                }
+            }
         }
 
         gestureDetector.onTouchEvent(ev)
         scaleDetector.onTouchEvent(ev)
 
-        if (isZoomingInProgress) {
+        if (isZoomingInProgress || scaleDetector.isInProgress) {
+            if (ev.actionMasked == MotionEvent.ACTION_POINTER_UP && ev.pointerCount <= 2) {
+                val pointerIndex = ev.actionIndex
+                val newPointerIndex = if (pointerIndex == 0) 1 else 0
+                if (newPointerIndex < ev.pointerCount) {
+                    lastTouchX = ev.getX(newPointerIndex)
+                    lastTouchY = ev.getY(newPointerIndex)
+                    activePointerId = ev.getPointerId(newPointerIndex)
+                }
+                isZoomingInProgress = false
+            }
             return true
         }
 
@@ -107,7 +223,6 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
                     parent?.requestDisallowInterceptTouchEvent(true)
                 }
                 multiPageScrollResidualY = 0f
-                blockPanUntilNextDown = false
                 lastTouchX = ev.x
                 lastTouchY = ev.y
                 activePointerId = ev.getPointerId(0)
@@ -117,16 +232,11 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
                 if (isVerticallyScrollable() || scaleFactor > 1f) {
                     parent?.requestDisallowInterceptTouchEvent(true)
                 }
-                if (!scaleDetector.isInProgress && scaleFactor > 1f) {
+                if (scaleFactor > 1f) {
                     val pointerIndex = ev.findPointerIndex(activePointerId)
                     if (pointerIndex != -1) {
                         val x = ev.getX(pointerIndex)
                         val y = ev.getY(pointerIndex)
-                        if (blockPanUntilNextDown) {
-                            lastTouchX = x
-                            lastTouchY = y
-                            return superHandled || scaleFactor > 1f
-                        }
                         val dx = x - lastTouchX
                         val dy = y - lastTouchY
                         posX += dx
@@ -137,6 +247,7 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
                         }
                         clampPosition()
                         invalidate()
+                        awakenScrollBars()
 
                         lastTouchX = x
                         lastTouchY = y
@@ -149,19 +260,40 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
                 val pointerId = ev.getPointerId(pointerIndex)
                 if (pointerId == activePointerId) {
                     val newPointerIndex = if (pointerIndex == 0) 1 else 0
-                    lastTouchX = ev.getX(newPointerIndex)
-                    lastTouchY = ev.getY(newPointerIndex)
-                    activePointerId = ev.getPointerId(newPointerIndex)
+                    if (newPointerIndex < ev.pointerCount) {
+                        lastTouchX = ev.getX(newPointerIndex)
+                        lastTouchY = ev.getY(newPointerIndex)
+                        activePointerId = ev.getPointerId(newPointerIndex)
+                    }
                 }
-                blockPanUntilNextDown = true
             }
 
-            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP -> {
+            MotionEvent.ACTION_UP -> {
                 parent?.requestDisallowInterceptTouchEvent(false)
+                if (scaleFactor > 1f && !wasPinchingInGesture) {
+                    velocityTracker?.let { vt ->
+                        vt.computeCurrentVelocity(1000, maxFlingVelocity.toFloat())
+                        val vx = vt.xVelocity.roundToInt()
+                        val vy = vt.yVelocity.roundToInt()
+                        if (abs(vx) > minFlingVelocity || abs(vy) > minFlingVelocity) {
+                            startFling(vx, vy)
+                        }
+                    }
+                }
+                recycleVelocityTracker()
                 activePointerId = INVALID_POINTER_ID
                 ignoreScaleAfterPointerUp = false
+                wasPinchingInGesture = false
                 multiPageScrollResidualY = 0f
-                blockPanUntilNextDown = false
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                parent?.requestDisallowInterceptTouchEvent(false)
+                recycleVelocityTracker()
+                activePointerId = INVALID_POINTER_ID
+                ignoreScaleAfterPointerUp = false
+                wasPinchingInGesture = false
+                multiPageScrollResidualY = 0f
             }
         }
 
@@ -169,7 +301,7 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
     }
 
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
-        return if (isZoomingInProgress) true else super.onInterceptTouchEvent(ev)
+        return if (isZoomingInProgress || scaleFactor > 1f) true else super.onInterceptTouchEvent(ev)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -202,7 +334,7 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
     }
 
     override fun computeVerticalScrollOffset(): Int {
-        return (getBaseScrollOffset() * scaleFactor - posY).roundToInt()
+        return (super.computeVerticalScrollOffset() * scaleFactor - posY).roundToInt()
     }
 
     override fun computeVerticalScrollRange(): Int {
@@ -212,62 +344,62 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
     private inner class ScaleListener : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
             zoomAnimator?.cancel()
+            stopFling()
             isZoomingInProgress = true
+            wasPinchingInGesture = true
             ignoreScaleAfterPointerUp = false
-            pinchStartScale = scaleFactor
-            pinchStartSpan = detector.currentSpan.takeIf { it > 0f } ?: 1f
-            pinchStartFocusX = detector.focusX
-            pinchStartFocusY = detector.focusY
+            prevFocusX = detector.focusX
+            prevFocusY = detector.focusY
             multiPageScrollResidualY = 0f
-            pinchContentFocusX = (pinchStartFocusX - posX) / scaleFactor
-            pinchContentFocusY = if (isSinglePage()) {
-                (pinchStartFocusY - posY) / scaleFactor
-            } else {
-                (getCurrentMultiPageVisualOffset() + pinchStartFocusY) / scaleFactor
-            }
-            suppressLayout(true)
             return true
         }
 
         override fun onScale(detector: ScaleGestureDetector): Boolean {
             if (ignoreScaleAfterPointerUp) return true
-            val spanRatio = detector.currentSpan / pinchStartSpan
-            if (spanRatio in 0.98f..1.02f) return true
+            val rawFactor = detector.scaleFactor
+            if (!rawFactor.isFinite() || rawFactor <= 0f) return true
 
-            val newScale = (pinchStartScale * spanRatio).coerceIn(1f, maxZoom)
-            if (newScale != scaleFactor) {
-                scaleFactor = newScale
+            val focusX = detector.focusX
+            val focusY = detector.focusY
+            val oldScale = scaleFactor
+            val newScale = (oldScale * rawFactor).coerceIn(1f, maxZoom)
 
-                posX = pinchStartFocusX - pinchContentFocusX * scaleFactor
-                if (isSinglePage()) {
-                    posY = pinchStartFocusY - pinchContentFocusY * scaleFactor
-                } else {
-                    val desiredVisualOffset = pinchContentFocusY * scaleFactor - pinchStartFocusY
-                    val visualDelta = desiredVisualOffset - getCurrentMultiPageVisualOffset()
-                    applyMultiPageVisualOffsetDelta(visualDelta)
-                }
+            val localX = (prevFocusX - posX) / oldScale
+            val localY = (prevFocusY - posY) / oldScale
 
-                clampPosition()
-                invalidate()
-                awakenScrollBars()
+            scaleFactor = newScale
+            posX = focusX - localX * newScale
 
-                zoomChangeListener?.invoke(isZoomedIn(), scaleFactor)
+            if (isSinglePage()) {
+                posY = focusY - localY * newScale
+            } else {
+                val visualDelta = posY + localY * newScale - focusY
+                applyMultiPageVisualOffsetDelta(visualDelta)
             }
 
+            clampPosition()
+            invalidate()
+            awakenScrollBars()
+
+            prevFocusX = focusX
+            prevFocusY = focusY
+
+            if (newScale != oldScale) {
+                zoomChangeListener?.invoke(isZoomedIn(), scaleFactor)
+            }
             return true
         }
 
         override fun onScaleEnd(detector: ScaleGestureDetector) {
             isZoomingInProgress = false
             ignoreScaleAfterPointerUp = false
-            suppressLayout(false)
             zoomEndListener?.invoke(scaleFactor)
         }
     }
 
     override fun fling(velocityX: Int, velocityY: Int): Boolean {
         return if (scaleFactor > 1f) {
-            super.fling(0, (velocityY / scaleFactor).roundToInt())
+            false
         } else {
             super.fling(velocityX, velocityY)
         }
@@ -284,7 +416,7 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
         }
         val contentHeight = getSinglePageContentHeight()
         val maxPosY = (contentHeight - height).coerceAtLeast(0f)
-        posY = posY.coerceIn(-maxPosY, maxPosY)
+        posY = posY.coerceIn(-maxPosY, 0f)
     }
 
     private fun getSinglePageContentHeight(): Float {
@@ -295,10 +427,6 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
     private fun isVerticallyScrollable(): Boolean {
         if (isSinglePage()) return false
         return super.canScrollVertically(1) || super.canScrollVertically(-1)
-    }
-
-    private fun getCurrentMultiPageVisualOffset(): Float {
-        return getBaseScrollOffset() * scaleFactor - posY
     }
 
     private fun applyMultiPageVisualOffsetDelta(delta: Float) {
@@ -315,9 +443,9 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
         val desiredVisualDelta = remainingDelta + multiPageScrollResidualY
         val unscaledScroll = (desiredVisualDelta / scaleFactor).toInt()
         if (unscaledScroll != 0) {
-            val beforeOffset = getBaseScrollOffset()
+            lastScrolledDy = 0
             scrollBy(0, unscaledScroll)
-            val consumedVisualScroll = (getBaseScrollOffset() - beforeOffset) * scaleFactor
+            val consumedVisualScroll = lastScrolledDy * scaleFactor
             multiPageScrollResidualY = desiredVisualDelta - consumedVisualScroll
         } else {
             multiPageScrollResidualY = desiredVisualDelta
@@ -331,10 +459,6 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
         }
     }
 
-    private fun getBaseScrollOffset(): Float {
-        return super.computeVerticalScrollOffset().toFloat()
-    }
-
     private fun isSinglePage(): Boolean {
         return (adapter?.itemCount ?: 0) <= 1
     }
@@ -344,8 +468,8 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
             if (!isZoomEnabled) return false
 
             val targetScale = when {
-                scaleFactor < 1.5f -> 1.5f
-                scaleFactor < maxZoom -> maxZoom
+                scaleFactor < 1.8f -> 2.2f
+                scaleFactor < maxZoom - 0.1f -> maxZoom
                 else -> 1f
             }
             zoomTo(targetScale, e.x, e.y, zoomDuration)
@@ -372,29 +496,28 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
 
     private fun zoomTo(targetScale: Float, focusX: Float, focusY: Float, duration: Long) {
         zoomAnimator?.cancel()
+        stopFling()
         val startScale = scaleFactor
-        val focusXInContent = (focusX - posX) / scaleFactor
-        val focusYInContent = if (isSinglePage()) {
-            (focusY - posY) / scaleFactor
-        } else {
-            (getCurrentMultiPageVisualOffset() + focusY) / scaleFactor
-        }
         multiPageScrollResidualY = 0f
 
         zoomAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             this.duration = duration
-            interpolator = AccelerateDecelerateInterpolator()
+            interpolator = DecelerateInterpolator(1.8f)
             addUpdateListener { animator ->
                 val fraction = animator.animatedValue as Float
+                val oldScale = scaleFactor
                 val newScale = startScale + (targetScale - startScale) * fraction
-                scaleFactor = newScale
 
-                posX = focusX - focusXInContent * scaleFactor
+                val localX = (focusX - posX) / oldScale
+                val localY = (focusY - posY) / oldScale
+
+                scaleFactor = newScale
+                posX = focusX - localX * newScale
+
                 if (isSinglePage()) {
-                    posY = focusY - focusYInContent * scaleFactor
+                    posY = focusY - localY * newScale
                 } else {
-                    val desiredVisualOffset = focusYInContent * scaleFactor - focusY
-                    val visualDelta = desiredVisualOffset - getCurrentMultiPageVisualOffset()
+                    val visualDelta = posY + localY * newScale - focusY
                     applyMultiPageVisualOffsetDelta(visualDelta)
                 }
 
@@ -415,8 +538,8 @@ class PinchZoomRecyclerView @JvmOverloads constructor(
 
     companion object {
         private const val INVALID_POINTER_ID = -1
-        private const val MAX_ZOOM = 3.0f
+        private const val MAX_ZOOM = 3.5f
         private const val HARD_MAX_ZOOM = 5.0f
-        private const val ZOOM_DURATION = 260L
+        private const val ZOOM_DURATION = 240L
     }
 }
